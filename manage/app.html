@@ -252,6 +252,25 @@
   </div>
 </dialog>
 
+<dialog id="loginDialog" class="modal" aria-labelledby="loginTitle">
+  <h3 id="loginTitle">Sign in</h3>
+  <div class="row">
+    <input id="loginInput" type="password" placeholder="ps5cat password" autocomplete="current-password" aria-label="ps5cat password">
+    <button id="loginBtn" type="button">Sign in</button>
+  </div>
+  <p class="hint">
+    Commits are made by your <span class="mono">ps5cat</span> server at <span class="mono" id="apiHint"></span>,
+    which holds the GitHub key. Nothing is stored on disk here: the session lives in
+    <span class="mono">sessionStorage</span> and disappears when the browser closes.
+  </p>
+  <p class="hint" id="loginHint"></p>
+  <div id="loginMsg" class="msg"></div>
+  <div class="actions">
+    <button type="button" class="ghost" id="signOutBtn" hidden>Sign out</button>
+    <button type="button" class="ghost" id="closeLoginBtn">Close</button>
+  </div>
+</dialog>
+
 <dialog id="addDialog" class="modal wide" aria-labelledby="addTitle">
   <h3 id="addTitle">Add GitHub repositories</h3>
   <form id="checkForm">
@@ -295,6 +314,33 @@
     get(k) { try { return localStorage.getItem(k) || ''; } catch { return ''; } },
     set(k, v) { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch {} },
   };
+
+  // ---------- Server mode ----------
+  // config.json may carry "api": a ps5cat service you host that holds the GitHub credential.
+  // The page then needs no token at all — only a password to open a session.
+  const CFG = window.__PS5PL_SOURCE__ || null;
+  const SAPI = String((CFG && CFG.api) || '').replace(/\/+$/, '');
+  const SERVER = !!SAPI;
+  const sess = {
+    get() { try { return sessionStorage.getItem('ps5pl.api') || ''; } catch { return ''; } },
+    set(v) { try { v ? sessionStorage.setItem('ps5pl.api', v) : sessionStorage.removeItem('ps5pl.api'); } catch {} },
+  };
+
+  async function apiFetch(path, opts = {}) {
+    const headers = { ...(opts.headers || {}) };
+    const tok = sess.get();
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+    const res = await fetch(SAPI + path, { ...opts, headers, cache: 'no-store' });
+    let body = null;
+    try { body = await res.json(); } catch {}
+    if (!res.ok) {
+      if (res.status === 401) sess.set('');
+      const err = new Error((body && body.error) || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return body;
+  }
 
   // ---------- Target detection ----------
   // https://OWNER.github.io/REPO/manage/ -> OWNER/REPO, so every fork manages its own list.
@@ -360,7 +406,7 @@
   const b64decode = (b64) => new TextDecoder().decode(Uint8Array.from(atob((b64 || '').replace(/\s/g, '')), (c) => c.charCodeAt(0)));
 
   function apiErrorText(e) {
-    if (e.status === 401) return 'Invalid or expired token.';
+    if (e.status === 401) return SERVER ? 'Not signed in (or the session expired) — sign in again.' : 'Invalid or expired token.';
     if (e.status === 403) return `Access denied (${esc(e.message)}). Make sure the token has Contents: Read and write on this repository, or the API rate limit may have been reached.`;
     if (e.status === 404) return 'Not found. If the repository is private, a token with access to it is required.';
     if (e.status === 409) return 'Conflict: the repository changed while saving. Please try again.';
@@ -369,9 +415,20 @@
 
   // ---------- Mode (read-only vs edit) ----------
   const hasToken = () => !!store.get(LS.token);
+  const canEdit = () => (SERVER ? !!sess.get() : hasToken());
 
   function renderMode() {
     const banner = $('modeBanner');
+    if (SERVER) {
+      if (sess.get()) {
+        banner.className = 'msg show ok';
+        banner.innerHTML = `<b>Edit mode</b> — changes are committed to <span class="mono">${esc(target.owner)}/${esc(target.repo)}</span> by your ps5cat server. No GitHub token is stored in this browser.`;
+      } else {
+        banner.className = 'msg show info';
+        banner.innerHTML = `<b>Read-only mode.</b> To add or remove payloads, <a href="#" data-open-token>sign in</a> — the commit is made by your ps5cat server, so no token is needed here.`;
+      }
+      return;
+    }
     if (hasToken()) {
       banner.className = 'msg show ok';
       banner.innerHTML = `<b>Edit mode</b> — changes are written to <span class="mono">${esc(target.owner)}/${esc(target.repo)}</span> using the token saved in this browser.`;
@@ -390,6 +447,19 @@
   const fileNameFor = (owner, repo) => `${owner}__${repo}.txt`;
 
   async function fetchDir() {
+    if (SERVER) {
+      const data = await apiFetch('/repos');
+      files = (data.repos || [])
+        .map((slug) => {
+          const [owner, repo] = slug.split('/');
+          return {
+            name: fileNameFor(owner, repo), path: `${DIR}/${fileNameFor(owner, repo)}`, sha: null,
+            owner, repo, key: slug.toLowerCase(), ids: [`${owner}-${repo}`.toLowerCase()],
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+      return;
+    }
     let data;
     try {
       data = await gh(`/repos/${target.owner}/${target.repo}/contents/${DIR}?ref=${BRANCH}`);
@@ -527,8 +597,10 @@
     $('ownerInput').value = target.owner;
     $('repoNameInput').value = target.repo;
     $('originHint').textContent = location.origin;
-    $('openTokenBtn').innerHTML = hasToken() ? '<span class="dot-ok"></span>Token saved' : 'Set GitHub token';
-    $('openTokenBtn').className = hasToken() ? 'ghost small token-btn' : 'small token-btn';
+    $('openTokenBtn').innerHTML = SERVER
+      ? (sess.get() ? '<span class="dot-ok"></span>Signed in' : 'Sign in')
+      : (hasToken() ? '<span class="dot-ok"></span>Token saved' : 'Set GitHub token');
+    $('openTokenBtn').className = canEdit() ? 'ghost small token-btn' : 'small token-btn';
     $('clearTokenBtn').disabled = !hasToken();
     renderSource();
     $('tokenInput').placeholder = hasToken() ? 'Token saved ✓ (paste another to replace)' : 'github_pat_…';
@@ -583,6 +655,21 @@
   // then refreshes the list so "pending" badges resolve on their own.
   async function watchUpdate(startedAt, newKeys) {
     const msg = $('listMsg');
+    if (SERVER) {
+      const deadline = Date.now() + 10 * 60 * 1000;
+      showMsg(msg, 'info', 'Committed. Waiting for <span class="mono">payloads.json</span> to regenerate…');
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 8000));
+        await loadCatalog();
+        if (!newKeys || newKeys.every((k) => catalog[k])) {
+          await refresh();
+          showMsg(msg, 'ok', 'payloads.json updated — the list is current now.');
+          return;
+        }
+      }
+      showMsg(msg, 'err', `payloads.json hasn't picked up ${newKeys ? esc(newKeys.join(', ')) : 'the change'} after 10 minutes — check the repository's Actions tab, then Refresh. Probably no published release with a .elf or .bin file.`);
+      return;
+    }
     const deadline = Date.now() + 10 * 60 * 1000;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     let run = null;
@@ -641,8 +728,12 @@
     const n = pending.length;
     const btn = $('addBtn');
     btn.textContent = n ? `Add ${plural(n)}` : 'Add';
-    btn.disabled = !n || !hasToken();
-    if (n && !hasToken()) showMsg($('modalMsg'), 'info', 'Set your GitHub token first: <a href="#" data-open-token>open token settings</a>.');
+    btn.disabled = !n || !canEdit();
+    if (n && !canEdit()) {
+      showMsg($('modalMsg'), 'info', SERVER
+        ? 'Sign in first: <a href="#" data-open-token>open sign-in</a>.'
+        : 'Set your GitHub token first: <a href="#" data-open-token>open token settings</a>.');
+    }
   }
 
   function renderResults() {
@@ -769,10 +860,21 @@
       ? `Add ${names[0]}`
       : `Add ${list.length} repositories\n\n${names.map((n) => `- ${n}`).join('\n')}`;
     try {
-      await commitFiles(list.map((p) => ({
-        path: `${DIR}/${fileNameFor(p.owner, p.repo)}`,
-        content: `https://github.com/${p.owner}/${p.repo}\n`,
-      })), message);
+      if (SERVER) {
+        // One commit per repository; the push triggers the payloads.json workflow, as with a token.
+        for (const p of list) {
+          await apiFetch('/repos', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: `${p.owner}/${p.repo}` }),
+          });
+        }
+      } else {
+        await commitFiles(list.map((p) => ({
+          path: `${DIR}/${fileNameFor(p.owner, p.repo)}`,
+          content: `https://github.com/${p.owner}/${p.repo}\n`,
+        })), message);
+      }
       resetAddModal();
       $('addDialog').close();
       await refresh();
@@ -830,11 +932,15 @@
     if (!confirmed) return;
     btn.disabled = true; btn.textContent = 'Removing…';
     try {
-      await gh(`/repos/${target.owner}/${target.repo}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: `Remove ${label}`, sha: f.sha, branch: BRANCH }),
-      });
+      if (SERVER) {
+        await apiFetch(`/repos/${encodeURIComponent(f.owner)}/${encodeURIComponent(f.repo)}`, { method: 'DELETE' });
+      } else {
+        await gh(`/repos/${target.owner}/${target.repo}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: `Remove ${label}`, sha: f.sha, branch: BRANCH }),
+        });
+      }
       await refresh();
       showMsg(msg, 'ok', `<b>${esc(label)}</b> removed. payloads.json will be regenerated by the Action.`);
     } catch (e) {
@@ -849,7 +955,7 @@
 
   function renderSource() {
     const box = $('sourceBox');
-    box.hidden = !SRC || !onPages || SRC.isUpstream;
+    box.hidden = !SRC || !onPages || SRC.isUpstream || SERVER;
     if (box.hidden) return;
     $('upstreamName').textContent = `${SRC.upstream} (${SRC.version})`;
     for (const r of document.querySelectorAll('input[name="source"]')) {
@@ -904,12 +1010,63 @@
     $('tokenDialog').showModal();
     $('tokenInput').focus();
   }
-  $('openTokenBtn').addEventListener('click', openTokenModal);
+  $('openTokenBtn').addEventListener('click', () => (SERVER ? openLoginModal() : openTokenModal()));
   $('closeTokenBtn').addEventListener('click', () => $('tokenDialog').close());
   document.addEventListener('click', (ev) => {
     if (!ev.target.closest('[data-open-token]')) return;
     ev.preventDefault();
-    openTokenModal();
+    if (SERVER) openLoginModal(); else openTokenModal();
+  });
+
+  // ---------- Sign-in modal (server mode) ----------
+  function openLoginModal() {
+    if (!$('loginDialog')) return;
+    if ($('addDialog').open) $('addDialog').close();
+    hideMsg($('loginMsg'));
+    $('apiHint').textContent = SAPI.replace(/^https?:\/\//, '');
+    $('signOutBtn').hidden = !sess.get();
+    $('loginHint').textContent = sess.get()
+      ? 'A session is active. Signing in again replaces it.'
+      : 'Ask the person who set up the server for the password.';
+    $('loginDialog').showModal();
+    if (!sess.get()) $('loginInput').focus();
+  }
+  $('closeLoginBtn').addEventListener('click', () => $('loginDialog').close());
+  $('signOutBtn').addEventListener('click', () => {
+    sess.set('');
+    $('loginDialog').close();
+    renderTarget();
+    refresh();
+    updateAddButton();
+  });
+  $('loginInput').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); $('loginBtn').click(); }
+  });
+  $('loginBtn').addEventListener('click', async () => {
+    const msg = $('loginMsg');
+    const btn = $('loginBtn');
+    const password = $('loginInput').value;
+    if (!password) { showMsg(msg, 'err', 'Enter the password first.'); return; }
+    btn.disabled = true; btn.textContent = 'Signing in…';
+    try {
+      const res = await fetch(`${SAPI}/login`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }), cache: 'no-store',
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`), { status: res.status });
+      sess.set(body.token);
+      $('loginInput').value = '';
+      $('loginDialog').close();
+      renderTarget();
+      await refresh();
+      updateAddButton();
+      showMsg($('tokenMsg'), 'ok', `Signed in. Changes are committed by your ps5cat server — no GitHub token in this browser.`);
+    } catch (e) {
+      showMsg(msg, 'err', e.status === 429 ? 'Too many attempts — wait a few minutes.' : esc(e.message || String(e)));
+    } finally {
+      btn.disabled = false; btn.textContent = 'Sign in';
+    }
   });
   $('tokenInput').addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') { ev.preventDefault(); $('saveTokenBtn').click(); }
