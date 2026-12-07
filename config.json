@@ -1,5 +1,6 @@
 {
   "source": "local",
   "upstream": "rfarkv/ps5-personal-payloads-catalog",
-  "version": "v1"
+  "version": "v1",
+  "api": "https://ps5cat.ctoner.space:8443"
 }
